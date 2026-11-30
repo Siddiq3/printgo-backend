@@ -1,27 +1,27 @@
-// Cashfree Payment Gateway — used ONLY for shops buying PrintGo plans.
+// Cashfree Payment Gateway, used ONLY for shops buying PrintGo plans.
 // Customer print payments never go through Cashfree (direct UPI / counter).
 // Docs: https://docs.cashfree.com/reference/pg-new-apis-endpoint
-import crypto from 'node:crypto';
+import { hmac, safeEqual } from './crypto.mjs';
 
 const API_VERSION = '2023-08-01';
 
-function config() {
-  const env = process.env.CASHFREE_ENV === 'production' ? 'production' : 'sandbox';
+export function cashfreeConfig(env) {
+  const mode = env.CASHFREE_ENV === 'production' ? 'production' : 'sandbox';
   return {
-    env,
-    baseUrl: env === 'production' ? 'https://api.cashfree.com/pg' : 'https://sandbox.cashfree.com/pg',
-    clientId: process.env.CASHFREE_CLIENT_ID,
-    clientSecret: process.env.CASHFREE_CLIENT_SECRET,
+    mode,
+    baseUrl: mode === 'production' ? 'https://api.cashfree.com/pg' : 'https://sandbox.cashfree.com/pg',
+    clientId: env.CASHFREE_CLIENT_ID,
+    clientSecret: env.CASHFREE_CLIENT_SECRET,
   };
 }
 
-export function cashfreeConfigured() {
-  const c = config();
+export const cashfreeConfigured = (env) => {
+  const c = cashfreeConfig(env);
   return Boolean(c.clientId && c.clientSecret);
-}
+};
 
-async function call(method, path, body) {
-  const c = config();
+async function call(env, method, path, body) {
+  const c = cashfreeConfig(env);
   const res = await fetch(`${c.baseUrl}${path}`, {
     method,
     headers: {
@@ -48,12 +48,9 @@ async function call(method, path, body) {
   return data;
 }
 
-/**
- * Create a checkout order. Returns { payment_session_id, order_id, order_status, ... }.
- * The web app opens Cashfree checkout (JS SDK) with payment_session_id.
- */
-export function createOrder({ orderId, amountPaise, customer, returnUrl, notifyUrl, note, tags }) {
-  return call('POST', '/orders', {
+/** Create a checkout order → { payment_session_id, order_id, order_status, ... } */
+export function createOrder(env, { orderId, amountPaise, customer, returnUrl, notifyUrl, note, tags }) {
+  return call(env, 'POST', '/orders', {
     order_id: orderId,
     order_amount: Number((amountPaise / 100).toFixed(2)),
     order_currency: 'INR',
@@ -63,31 +60,18 @@ export function createOrder({ orderId, amountPaise, customer, returnUrl, notifyU
       customer_phone: customer.phone,
       customer_name: customer.name,
     },
-    order_meta: {
-      return_url: returnUrl,
-      ...(notifyUrl ? { notify_url: notifyUrl } : {}),
-    },
+    order_meta: { return_url: returnUrl, ...(notifyUrl ? { notify_url: notifyUrl } : {}) },
     order_note: note,
     order_tags: tags,
   });
 }
 
-/** Fetch an order. order_status is ACTIVE | PAID | EXPIRED | TERMINATED ... */
-export function getOrder(orderId) {
-  return call('GET', `/orders/${encodeURIComponent(orderId)}`);
-}
+/** order_status is ACTIVE | PAID | EXPIRED | TERMINATED ... */
+export const getOrder = (env, orderId) => call(env, 'GET', `/orders/${encodeURIComponent(orderId)}`);
 
-export function checkoutMode() {
-  return config().env;
-}
-
-/**
- * Verify a Cashfree webhook: signature = base64(HMAC_SHA256(timestamp + rawBody, clientSecret)).
- */
-export function verifyWebhookSignature(rawBody, timestamp, signature, secret = config().clientSecret) {
+/** Webhook signature = base64(HMAC_SHA256(timestamp + rawBody, clientSecret)). */
+export async function verifyWebhookSignature(rawBody, timestamp, signature, secret) {
   if (!rawBody || !timestamp || !signature || !secret) return false;
-  const expected = crypto.createHmac('sha256', secret).update(`${timestamp}${rawBody}`).digest('base64');
-  const a = Buffer.from(expected);
-  const b = Buffer.from(String(signature));
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const expected = await hmac(secret, `${timestamp}${rawBody}`, 'base64');
+  return safeEqual(expected, signature);
 }

@@ -1,54 +1,44 @@
-import { get, keys } from '../lib/db.mjs';
 import { notFound } from '../lib/http.mjs';
+import { shopFromRow } from '../lib/db.mjs';
 import { activePlan, planSummary } from '../lib/plans.mjs';
 import { DEFAULT_PRICING } from '../lib/pricing.mjs';
 
 export const DEFAULT_SETTINGS = {
-  acceptingOrders: true, // shop open / closed switch
+  acceptingOrders: true, // open / closed switch
   acceptUpi: true,
   acceptCounter: true,
-  autoPrint: false, // print UPI jobs as soon as customer says "paid", without owner approval
-  requireUtr: false, // ask customer for last 4 digits of UPI reference
+  autoPrint: false, // print UPI jobs as soon as the customer says "paid"
+  requireUtr: false, // ask for last 4 digits of the UPI reference
 };
 
-export async function loadShop(shopId) {
-  const shop = await get(keys.shop(shopId));
+export async function loadShop(env, shopId) {
+  const shop = shopFromRow(await env.DB.prepare('SELECT * FROM shops WHERE id = ?').bind(shopId).first());
   if (!shop) throw notFound('Shop');
   return shop;
 }
 
-export async function loadShopBySlug(slug) {
-  const lookup = await get(keys.slug(String(slug).toLowerCase()));
-  if (!lookup) throw notFound('Shop');
-  return loadShop(lookup.shopId);
+export async function loadShopBySlug(env, slug) {
+  const shop = shopFromRow(await env.DB.prepare('SELECT * FROM shops WHERE slug = ?').bind(String(slug).toLowerCase()).first());
+  if (!shop) throw notFound('Shop');
+  return shop;
 }
 
-export function shopSettings(shop) {
-  return { ...DEFAULT_SETTINGS, ...(shop.settings || {}) };
-}
+export const shopSettings = (shop) => ({ ...DEFAULT_SETTINGS, ...(shop.settings || {}) });
+export const shopPricing = (shop) => shop.pricing || DEFAULT_PRICING;
 
-export function shopPricing(shop) {
-  return shop.pricing || DEFAULT_PRICING;
-}
-
-/** Paper sizes the customer may choose: allowed by plan AND priced by the shop. */
 export function allowedPaperSizes(shop) {
   const plan = activePlan(shop.plan);
   return plan ? plan.paperSizes : [];
 }
 
-export function shopLink(shop) {
-  const base = (process.env.WEB_APP_URL || '').replace(/\/$/, '');
-  return `${base}/s/${shop.slug}`;
-}
+export const shopLink = (env, shop) => `${String(env.WEB_APP_URL || '').replace(/\/$/, '')}/s/${shop.slug}`;
 
-/** What the shop owner sees about their own shop. */
-export function ownerShopView(shop) {
+export function ownerShopView(env, shop) {
   return {
     id: shop.id,
     name: shop.name,
     slug: shop.slug,
-    link: shopLink(shop),
+    link: shopLink(env, shop),
     ownerName: shop.ownerName,
     email: shop.email,
     phone: shop.phone,
@@ -64,13 +54,12 @@ export function ownerShopView(shop) {
   };
 }
 
-/** What a customer sees on the upload page. Never exposes owner details or keys. */
+/** What a customer sees on the upload page. */
 export function publicShopView(shop) {
   const settings = shopSettings(shop);
   const plan = activePlan(shop.plan);
-  const hasUpi = Boolean(shop.upiId);
   const paymentMethods = [];
-  if (settings.acceptUpi && hasUpi) paymentMethods.push('upi');
+  if (settings.acceptUpi && shop.upiId) paymentMethods.push('upi');
   if (settings.acceptCounter) paymentMethods.push('counter');
   const open = Boolean(plan) && settings.acceptingOrders && paymentMethods.length > 0;
   return {

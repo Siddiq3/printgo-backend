@@ -1,4 +1,4 @@
-// Small HTTP helpers shared by all routes (no AWS SDK imports: safe to unit test).
+// HTTP helpers for the Worker (Request/Response). No Cloudflare-only APIs, so unit tests run in Node.
 
 export class HttpError extends Error {
   constructor(status, code, message, extra) {
@@ -15,29 +15,30 @@ export const forbidden = (code = 'forbidden', message) => new HttpError(403, cod
 export const notFound = (what = 'Resource') => new HttpError(404, 'not_found', `${what} not found`);
 export const conflict = (code, message) => new HttpError(409, code, message);
 
-export function json(statusCode, body, headers = {}) {
-  return {
-    statusCode,
-    headers: { 'content-type': 'application/json', ...headers },
-    body: body === undefined ? '' : JSON.stringify(body),
-  };
+export const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  'access-control-allow-headers': 'authorization, content-type, x-webhook-signature, x-webhook-timestamp',
+  'access-control-max-age': '600',
+};
+
+export function json(status, body, headers = {}) {
+  return new Response(body === undefined ? null : JSON.stringify(body), {
+    status,
+    headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...CORS, ...headers },
+  });
 }
 
 export function errorResponse(err) {
   if (err instanceof HttpError) {
     return json(err.status, { error: err.code, message: err.message, ...(err.extra || {}) });
   }
-  console.error('Unhandled error', err);
+  console.error('Unhandled error', err?.stack || err);
   return json(500, { error: 'internal_error', message: 'Something went wrong' });
 }
 
-export function rawBody(event) {
-  if (!event.body) return '';
-  return event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body;
-}
-
-export function parseBody(event) {
-  const raw = rawBody(event);
+export async function readJson(request) {
+  const raw = await request.text();
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);
@@ -48,30 +49,7 @@ export function parseBody(event) {
   }
 }
 
-export function header(event, name) {
-  const headers = event.headers || {};
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === lower) return v;
-  }
-  return undefined;
-}
-
-/** Strip the stage prefix (/dev, /prod) that HTTP API adds to rawPath for named stages. */
-export function routePath(event) {
-  let path = event.rawPath || event.path || '/';
-  const stage = event.requestContext?.stage;
-  if (stage && stage !== '$default' && (path === `/${stage}` || path.startsWith(`/${stage}/`))) {
-    path = path.slice(stage.length + 1) || '/';
-  }
-  if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
-  return path;
-}
-
-/**
- * Tiny router. Routes look like 'GET /owner/jobs/:id'.
- * Returns { handler, params } or null.
- */
+/** Tiny router. Routes look like 'GET /owner/jobs/:id'. */
 export function createRouter(routes) {
   const compiled = Object.entries(routes).map(([key, handler]) => {
     const [method, pattern] = key.split(' ');

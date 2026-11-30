@@ -1,10 +1,10 @@
 // Unit tests for modules with no AWS dependencies. Run: npm test
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
+import nodeCrypto from 'node:crypto';
 
-import { createRouter, routePath, phone, HttpError } from '../src/lib/http.mjs';
-import { hashPassword, verifyPassword, signJwt, verifyJwt, newShopKey, newJobCode } from '../src/lib/crypto.mjs';
+import { createRouter, phone, HttpError } from '../src/lib/http.mjs';
+import { hashPassword, verifyPassword, signJwt, verifyJwt, signToken, verifyToken, newShopKey, newJobCode } from '../src/lib/crypto.mjs';
 import { PLANS, activePlan, applyPlanPurchase, trialPlan, planSummary } from '../src/lib/plans.mjs';
 import { countSelectedPages, quoteJob, sanitizePricing, DEFAULT_PRICING } from '../src/lib/pricing.mjs';
 import { buildUpiLink, isValidVpa } from '../src/lib/upi.mjs';
@@ -21,34 +21,35 @@ test('router matches params, 404 and 405', () => {
   assert.deepEqual(match('DELETE', '/a/1'), { methodNotAllowed: true });
 });
 
-test('routePath strips named stage', () => {
-  assert.equal(routePath({ rawPath: '/dev/owner/shop', requestContext: { stage: 'dev' } }), '/owner/shop');
-  assert.equal(routePath({ rawPath: '/owner/shop/', requestContext: { stage: '$default' } }), '/owner/shop');
-  assert.equal(routePath({ rawPath: '/devices', requestContext: { stage: 'dev' } }), '/devices');
-});
-
 test('phone validation', () => {
   assert.equal(phone('+91 98765 43210'), '9876543210');
   assert.throws(() => phone('12345'), HttpError);
   assert.equal(phone('', 'p', { optional: true }), undefined);
 });
 
-test('password hashing', () => {
-  const h = hashPassword('secret123');
-  assert.ok(verifyPassword('secret123', h));
-  assert.ok(!verifyPassword('wrong', h));
-  assert.ok(!verifyPassword('x', 'garbage'));
+test('password hashing', async () => {
+  const h = await hashPassword('secret123');
+  assert.ok(await verifyPassword('secret123', h));
+  assert.ok(!(await verifyPassword('wrong', h)));
+  assert.ok(!(await verifyPassword('x', 'garbage')));
 });
 
-test('jwt sign/verify/tamper/expire', () => {
-  const t = signJwt({ sub: 'shop1', role: 'owner' }, 's'.repeat(32));
-  assert.equal(verifyJwt(t, 's'.repeat(32)).sub, 'shop1');
-  assert.equal(verifyJwt(t, 'x'.repeat(32)), null);
+test('jwt sign/verify/tamper/expire', async () => {
+  const t = await signJwt({ sub: 'shop1', role: 'owner' }, 's'.repeat(32));
+  assert.equal((await verifyJwt(t, 's'.repeat(32))).sub, 'shop1');
+  assert.equal(await verifyJwt(t, 'x'.repeat(32)), null);
   const [h, , s] = t.split('.');
   const forged = Buffer.from(JSON.stringify({ sub: 'other', role: 'owner', exp: 9e9 })).toString('base64url');
-  assert.equal(verifyJwt(`${h}.${forged}.${s}`, 's'.repeat(32)), null);
-  const expired = signJwt({ sub: 'a' }, 'k'.repeat(32), { expiresInSec: -10 });
-  assert.equal(verifyJwt(expired, 'k'.repeat(32)), null);
+  assert.equal(await verifyJwt(`${h}.${forged}.${s}`, 's'.repeat(32)), null);
+  const expired = await signJwt({ sub: 'a' }, 'k'.repeat(32), { expiresInSec: -10 });
+  assert.equal(await verifyJwt(expired, 'k'.repeat(32)), null);
+});
+
+test('signed file tokens expire and reject tampering', async () => {
+  const t = await signToken({ k: 'a', exp: Date.now() + 1000 }, 'k'.repeat(32));
+  assert.equal((await verifyToken(t, 'k'.repeat(32))).k, 'a');
+  assert.equal(await verifyToken(t + 'x', 'k'.repeat(32)), null);
+  assert.equal(await verifyToken(await signToken({ k: 'a', exp: Date.now() - 1 }, 'k'.repeat(32)), 'k'.repeat(32)), null);
 });
 
 test('ids', () => {
@@ -131,12 +132,12 @@ test('IST dates', () => {
   assert.equal(istDayStartIso(0, Date.parse('2026-11-30T20:00:00Z')), '2026-11-30T18:30:00.000Z');
 });
 
-test('Cashfree webhook signature', () => {
+test('Cashfree webhook signature', async () => {
   const secret = 'cf_secret';
   const body = '{"data":{"order":{"order_id":"PG_1"}}}';
   const ts = '1700000000';
-  const sig = crypto.createHmac('sha256', secret).update(ts + body).digest('base64');
-  assert.ok(verifyWebhookSignature(body, ts, sig, secret));
-  assert.ok(!verifyWebhookSignature(body + ' ', ts, sig, secret));
-  assert.ok(!verifyWebhookSignature(body, ts, undefined, secret));
+  const sig = nodeCrypto.createHmac('sha256', secret).update(ts + body).digest('base64');
+  assert.ok(await verifyWebhookSignature(body, ts, sig, secret));
+  assert.ok(!(await verifyWebhookSignature(body + ' ', ts, sig, secret)));
+  assert.ok(!(await verifyWebhookSignature(body, ts, undefined, secret)));
 });

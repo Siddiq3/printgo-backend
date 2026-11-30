@@ -1,0 +1,42 @@
+# PrintGo backend on Cloudflare Workers.
+# Setup steps are in README.md. Secrets (not in this file):
+#   npx wrangler secret put JWT_SECRET
+#   npx wrangler secret put CASHFREE_CLIENT_ID
+#   npx wrangler secret put CASHFREE_CLIENT_SECRET
+
+name = "printgo-api"
+main = "src/index.mjs"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[vars]
+WEB_APP_URL = "https://printgo.in"
+CASHFREE_ENV = "sandbox"          # change to "production" when going live
+FILE_RETENTION_HOURS = "24"       # customer files older than this are deleted by the cron
+JOB_RETENTION_DAYS = "90"         # order history kept for the dashboard
+
+[[d1_databases]]
+binding = "DB"
+database_name = "printgo"
+database_id = "REPLACE_WITH_ID_FROM_wrangler_d1_create"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "printgo-files"
+
+# One Durable Object per shop keeps the live WebSockets (shop PC + owner panel).
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "ShopHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ShopHub"]
+
+# Hourly cleanup: delete old customer files and expired rows.
+[triggers]
+crons = ["17 * * * *"]
+
+[observability]
+enabled = true

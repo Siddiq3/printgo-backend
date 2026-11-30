@@ -1,14 +1,14 @@
 // Print job state machine.
 //
-//   uploading ──submit──▶ awaiting_payment (UPI) ──customer "I've paid"──▶ awaiting_approval ─┐
-//            └─submit──▶ awaiting_approval (pay at counter) ───────────────────────────────┤
-//                                                    owner approves / autoPrint ──────────▶ queued
+//   uploading ──submit(upi)──▶ awaiting_payment ──"I've paid"──▶ awaiting_approval ─┐
+//            └─submit(counter)──────────────────────────────▶ awaiting_approval ──┤ owner approves / autoPrint
+//                                                                                  ▼
 //   queued ──agent claims──▶ printing ──▶ done | failed (owner can retry ▶ queued)
-//   any open state ──owner──▶ rejected ;  uploading/awaiting_payment ──customer──▶ cancelled
-import { get, keys, update, transact, isConditionFailure, TABLE } from '../lib/db.mjs';
+//   open states ──owner──▶ rejected ;  uploading/awaiting_payment ──customer──▶ cancelled
 import { HttpError, conflict, notFound } from '../lib/http.mjs';
+import { jobFromRow, jobSet, placeholders, changes } from '../lib/db.mjs';
 import { activePlan } from '../lib/plans.mjs';
-import { istDate, nowIso, ttlInDays } from '../lib/time.mjs';
+import { istDate, nowIso } from '../lib/time.mjs';
 import { pushToShop } from '../lib/push.mjs';
 
 export const STATUS = {
@@ -23,158 +23,120 @@ export const STATUS = {
   CANCELLED: 'cancelled',
 };
 
-export const OPEN_STATUSES = [STATUS.AWAITING_PAYMENT, STATUS.AWAITING_APPROVAL, STATUS.QUEUED, STATUS.PRINTING, STATUS.FAILED];
-
-export const JOB_TTL_DAYS = 90; // job history kept for dashboard/earnings
-
-export async function loadJob(jobId) {
-  const job = await get(keys.job(jobId), { consistent: true });
+export async function loadJob(env, jobId) {
+  const job = jobFromRow(await env.DB.prepare('SELECT * FROM jobs WHERE id = ?').bind(jobId).first());
   if (!job) throw notFound('Order');
   return job;
 }
 
-export async function loadShopJob(shopId, jobId) {
-  const job = await loadJob(jobId);
+export async function loadShopJob(env, shopId, jobId) {
+  const job = await loadJob(env, jobId);
   if (job.shopId !== shopId) throw notFound('Order');
   return job;
 }
 
-function historyEntry(status, by, note) {
-  return { status, by, at: nowIso(), ...(note ? { note } : {}) };
-}
+const historyEntry = (status, by, note) => ({ status, by, at: nowIso(), ...(note ? { note } : {}) });
+const addHistory = (job, status, by, note) => [...(job.history || []), historyEntry(status, by, note)].slice(-30);
 
-/**
- * Move a job to a new status only if it is currently in one of `from`.
- * Returns the updated job or throws 409.
- */
-export async function transition(job, from, to, { by, note, set = {} } = {}) {
-  const values = {};
-  from.forEach((s, i) => (values[`:f${i}`] = s));
-  try {
-    return await update(keys.job(job.id), {
-      set: {
-        status: to,
-        updatedAt: nowIso(),
-        history: [...(job.history || []), historyEntry(to, by, note)].slice(-30),
-        ...set,
-      },
-      condition: `#st IN (${from.map((_, i) => `:f${i}`).join(', ')})`,
-      names: { '#st': 'status' },
-      values,
-    });
-  } catch (err) {
-    if (isConditionFailure(err)) {
-      throw conflict('invalid_state', `Order is no longer in a state that allows this (current: ${job.status})`);
-    }
-    throw err;
+/** Move a job to `to` only if it is currently in one of `from`; returns the updated job or throws 409. */
+export async function transition(env, job, from, to, { by, note, set = {} } = {}) {
+  const { sql, values } = jobSet({ ...set, status: to, updatedAt: nowIso(), history: addHistory(job, to, by, note) });
+  const res = await env.DB.prepare(`UPDATE jobs SET ${sql} WHERE id = ? AND status IN (${placeholders(from.length)})`)
+    .bind(...values, job.id, ...from)
+    .run();
+  if (!changes(res)) {
+    const current = await loadJob(env, job.id);
+    throw conflict('invalid_state', `Order is no longer in a state that allows this (current: ${current.status})`);
   }
+  return loadJob(env, job.id);
 }
 
 /**
- * Release a job to the printer: checks the plan and the daily page limit
- * atomically, then notifies the shop's agent(s).
+ * Release a job to the printer. Checks the plan and the daily page limit and counts
+ * the pages in one D1 transaction, then notifies the shop's PCs.
  */
-export async function queueJob(job, shop, { by, from, set = {} }) {
+export async function queueJob(env, job, shop, { by, from, set = {} }) {
   const plan = activePlan(shop.plan);
   if (!plan) throw new HttpError(402, 'plan_expired', 'Your PrintGo plan has expired. Renew to keep printing.');
+  const countUsage = !job.usageCounted;
+  if (countUsage && plan.dailyPages !== null && job.totalPages > plan.dailyPages) {
+    throw new HttpError(429, 'daily_limit_reached', `This order (${job.totalPages} pages) is above your plan's ${plan.dailyPages} pages/day limit.`);
+  }
 
   const now = nowIso();
-  const values = { ':q': STATUS.QUEUED, ':now': now };
-  from.forEach((s, i) => (values[`:f${i}`] = s));
-  const setExtra = Object.entries(set);
-  setExtra.forEach(([, v], i) => (values[`:x${i}`] = v));
-  values[':hist'] = [...(job.history || []), historyEntry(STATUS.QUEUED, by)].slice(-30);
-  const names = { '#st': 'status', '#u': 'updatedAt', '#h': 'history', '#uc': 'usageCounted', '#qa': 'queuedAt' };
-  setExtra.forEach(([k], i) => (names[`#x${i}`] = k));
+  const day = istDate();
+  const { sql, values } = jobSet({
+    ...set,
+    status: 'queued',
+    updatedAt: now,
+    queuedAt: now,
+    usageCounted: true,
+    history: addHistory(job, 'queued', by),
+  });
 
-  const jobUpdate = {
-    Key: keys.job(job.id),
-    UpdateExpression:
-      'SET #st = :q, #u = :now, #h = :hist, #uc = :true, #qa = :now' +
-      setExtra.map((_, i) => `, #x${i} = :x${i}`).join(''),
-    ConditionExpression: `#st IN (${from.map((_, i) => `:f${i}`).join(', ')})`,
-    ExpressionAttributeNames: names,
-    ExpressionAttributeValues: { ...values, ':true': true },
-  };
-
-  const items = [];
-  const countUsage = !job.usageCounted;
+  let where = `id = ? AND status IN (${placeholders(from.length)})`;
+  const whereValues = [job.id, ...from];
+  if (countUsage && plan.dailyPages !== null) {
+    where += ' AND COALESCE((SELECT pages FROM usage WHERE shop_id = ? AND day = ?), 0) + ? <= ?';
+    whereValues.push(shop.id, day, job.totalPages, plan.dailyPages);
+  }
+  const statements = [env.DB.prepare(`UPDATE jobs SET ${sql} WHERE ${where}`).bind(...values, ...whereValues)];
   if (countUsage) {
-    const usageValues = { ':n': job.totalPages, ':ttl': ttlInDays(40) };
-    let condition;
-    if (plan.dailyPages !== null) {
-      if (job.totalPages > plan.dailyPages) {
-        throw new HttpError(429, 'daily_limit_reached', `This order (${job.totalPages} pages) is above your plan's ${plan.dailyPages} pages/day limit.`);
-      }
-      usageValues[':cap'] = plan.dailyPages - job.totalPages;
-      condition = 'attribute_not_exists(#p) OR #p <= :cap';
-    }
-    items.push({
-      update: {
-        Key: keys.usage(shop.id, istDate()),
-        UpdateExpression: 'ADD #p :n SET #ttl = if_not_exists(#ttl, :ttl)',
-        ConditionExpression: condition,
-        ExpressionAttributeNames: { '#p': 'pages', '#ttl': 'ttl' },
-        ExpressionAttributeValues: usageValues,
-      },
-    });
+    // changes() = rows touched by the UPDATE above, inside the same transaction
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO usage (shop_id, day, pages) SELECT ?, ?, ? WHERE changes() = 1
+         ON CONFLICT (shop_id, day) DO UPDATE SET pages = pages + excluded.pages`,
+      ).bind(shop.id, day, job.totalPages),
+    );
   }
-  items.push({ update: jobUpdate });
+  const [updated] = await env.DB.batch(statements);
 
-  try {
-    await transact(items);
-  } catch (err) {
-    if (err?.name === 'TransactionCanceledException') {
-      const reasons = err.CancellationReasons || [];
-      if (countUsage && reasons[0]?.Code === 'ConditionalCheckFailed') {
-        throw new HttpError(429, 'daily_limit_reached', `Daily limit of ${plan.dailyPages} pages reached. Upgrade your plan or try tomorrow.`);
-      }
-      if (reasons[reasons.length - 1]?.Code === 'ConditionalCheckFailed') {
-        throw conflict('invalid_state', `Order is no longer in a state that allows this (current: ${job.status})`);
-      }
+  if (!changes(updated)) {
+    const current = await loadJob(env, job.id);
+    if (from.includes(current.status) && countUsage) {
+      throw new HttpError(429, 'daily_limit_reached', `Daily limit of ${plan.dailyPages} pages reached. Upgrade your plan or try tomorrow.`);
     }
-    throw err;
+    throw conflict('invalid_state', `Order is no longer in a state that allows this (current: ${current.status})`);
   }
 
-  const queued = await loadJob(job.id);
-  await notifyJob(queued);
+  const queued = await loadJob(env, job.id);
+  await notifyJob(env, queued);
   return queued;
 }
 
-/** Tell agents + admin panels about a job change. */
-export async function notifyJob(job) {
+/** Tell PCs and owner panels about a job change. */
+export async function notifyJob(env, job) {
   const view = ownerJobView(job);
-  if (job.status === STATUS.QUEUED) {
-    await pushToShop(job.shopId, 'job.queued', view, ['agent']);
-  }
-  await pushToShop(job.shopId, 'job.updated', view, ['owner']);
+  if (job.status === STATUS.QUEUED) await pushToShop(env, job.shopId, 'job.queued', view, ['agent']);
+  await pushToShop(env, job.shopId, 'job.updated', view, ['owner']);
 }
 
-export function newJobItem({ id, code, shop, customerName, customerPhone, files, quote, ip }) {
-  const createdAt = nowIso();
-  return {
-    ...keys.job(id),
-    GSI1PK: `SHOP#${shop.id}#JOBS`,
-    GSI1SK: `${createdAt}#${id}`,
-    type: 'job',
-    id,
-    code,
-    shopId: shop.id,
-    customerName,
-    customerPhone,
-    files,
-    totalPages: quote.totalPages,
-    totalSheets: quote.totalSheets,
-    totalPaise: quote.totalPaise,
-    status: STATUS.UPLOADING,
-    payment: { method: null, status: 'pending' },
-    usageCounted: false,
-    history: [historyEntry(STATUS.UPLOADING, 'customer')],
-    createdAt,
-    updatedAt: createdAt,
-    clientIp: ip,
-    ttl: ttlInDays(JOB_TTL_DAYS),
-  };
+export async function insertJob(env, { id, code, shop, customerName, customerPhone, files, quote, ip }) {
+  const now = nowIso();
+  await env.DB.prepare(
+    `INSERT INTO jobs (id, shop_id, code, status, customer_name, customer_phone, files, total_pages, total_sheets,
+      total_paise, payment, usage_counted, history, client_ip, created_at, updated_at)
+     VALUES (?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+  )
+    .bind(
+      id,
+      shop.id,
+      code,
+      customerName,
+      customerPhone ?? null,
+      JSON.stringify(files),
+      quote.totalPages,
+      quote.totalSheets,
+      quote.totalPaise,
+      JSON.stringify({ method: null, status: 'pending' }),
+      JSON.stringify([historyEntry('uploading', 'customer')]),
+      ip ?? null,
+      now,
+      now,
+    )
+    .run();
+  return loadJob(env, id);
 }
 
 const fileView = (f) => ({
@@ -194,7 +156,6 @@ const fileView = (f) => ({
   amountPaise: f.amountPaise,
 });
 
-/** Customer-facing view (status page). */
 export function publicJobView(job) {
   return {
     id: job.id,
@@ -210,7 +171,6 @@ export function publicJobView(job) {
   };
 }
 
-/** Owner / agent view. */
 export function ownerJobView(job) {
   return {
     ...publicJobView(job),
@@ -228,5 +188,3 @@ export function ownerJobView(job) {
     completedAt: job.completedAt || null,
   };
 }
-
-export { TABLE };
